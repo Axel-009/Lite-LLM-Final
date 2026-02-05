@@ -23,6 +23,10 @@ from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
+from litellm.llms.bedrock.beta_headers_config import (
+    BedrockAPI,
+    get_bedrock_beta_filter,
+)
 from litellm.llms.bedrock.common_utils import (
     get_anthropic_beta_from_headers,
     is_claude_4_5_on_bedrock,
@@ -54,8 +58,7 @@ class AmazonAnthropicClaudeMessagesConfig(
 
     DEFAULT_BEDROCK_ANTHROPIC_API_VERSION = "bedrock-2023-05-31"
 
-    # Beta header patterns that are not supported by Bedrock Invoke API
-    # These will be filtered out to prevent 400 "invalid beta flag" errors
+    # Beta header filtering is now handled by centralized beta_headers_config module
 
     def __init__(self, **kwargs):
         BaseAnthropicMessagesConfig.__init__(self, **kwargs)
@@ -209,25 +212,6 @@ class AmazonAnthropicClaudeMessagesConfig(
 
         return any(pattern in model_lower for pattern in supported_patterns)
 
-    def _is_claude_opus_4_5(self, model: str) -> bool:
-        """
-        Check if the model is Claude Opus 4.5.
-
-        Args:
-            model: The model name
-
-        Returns:
-            True if the model is Claude Opus 4.5
-        """
-        model_lower = model.lower()
-        opus_4_5_patterns = [
-            "opus-4.5",
-            "opus_4.5",
-            "opus-4-5",
-            "opus_4_5",
-        ]
-        return any(pattern in model_lower for pattern in opus_4_5_patterns)
-
     def _is_claude_4_5_on_bedrock(self, model: str) -> bool:
         """
         Check if the model is Claude 4.5 on Bedrock.
@@ -241,49 +225,6 @@ class AmazonAnthropicClaudeMessagesConfig(
             True if the model is Claude 4.5
         """
         return is_claude_4_5_on_bedrock(model)
-
-    def _supports_tool_search_on_bedrock(self, model: str) -> bool:
-        """
-        Check if the model supports tool search on Bedrock.
-
-        On Amazon Bedrock, server-side tool search is supported on Claude Opus 4.5
-        and Claude Sonnet 4.5 with the tool-search-tool-2025-10-19 beta header.
-
-        Ref: https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
-
-        Args:
-            model: The model name
-
-        Returns:
-            True if the model supports tool search on Bedrock
-        """
-        model_lower = model.lower()
-
-        # Supported models for tool search on Bedrock
-        supported_patterns = [
-            # Opus 4.5
-            "opus-4.5",
-            "opus_4.5",
-            "opus-4-5",
-            "opus_4_5",
-            # Sonnet 4.5
-            "sonnet-4.5",
-            "sonnet_4.5",
-            "sonnet-4-5",
-            "sonnet_4_5",
-            # Opus 4.6
-            "opus-4.6",
-            "opus_4.6",
-            "opus-4-6",
-            "opus_4_6",
-            # sonnet 4.6
-            "sonnet-4.6",
-            "sonnet_4.6",
-            "sonnet-4-6",
-            "sonnet_4_6",
-        ]
-
-        return any(pattern in model_lower for pattern in supported_patterns)
 
     def _get_tool_search_beta_header_for_bedrock(
         self,
@@ -315,8 +256,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             programmatic_tool_calling_used or input_examples_used
         ):
             beta_set.discard(ANTHROPIC_TOOL_SEARCH_BETA_HEADER)
-            if self._supports_tool_search_on_bedrock(model):
-                beta_set.add("tool-search-tool-2025-10-19")
+            # Both headers must be sent together; centralized filter handles model restriction
+            beta_set.add("tool-search-tool-2025-10-19")
+            beta_set.add("tool-examples-2025-10-29")
 
     def _convert_output_format_to_inline_schema(
         self,
@@ -463,11 +405,15 @@ class AmazonAnthropicClaudeMessagesConfig(
             beta_set=beta_set,
         )
 
-        if "tool-search-tool-2025-10-19" in beta_set:
-            beta_set.add("tool-examples-2025-10-29")
+        # Filter beta headers using centralized whitelist with model-specific support and translation
+        # This handles advanced-tool-use translation and version/family restrictions
+        beta_filter = get_bedrock_beta_filter(BedrockAPI.INVOKE_MESSAGES)
+        filtered_betas = beta_filter.filter_beta_headers(
+            list(beta_set), model, translate=True
+        )
 
-        if beta_set:
-            anthropic_messages_request["anthropic_beta"] = list(beta_set)
+        if filtered_betas:
+            anthropic_messages_request["anthropic_beta"] = filtered_betas
 
         return anthropic_messages_request
 
