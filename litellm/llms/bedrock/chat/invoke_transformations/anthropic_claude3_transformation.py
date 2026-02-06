@@ -110,6 +110,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         # Bedrock Invoke doesn't support output_config parameter
         # Fixes: https://github.com/BerriAI/litellm/issues/22797
         _anthropic_request.pop("output_config", None)
+        # Bedrock doesn't support context_management as a body param;
+        # the feature is enabled via the anthropic-beta header instead
+        _anthropic_request.pop("context_management", None)
         if "anthropic_version" not in _anthropic_request:
             _anthropic_request["anthropic_version"] = self.anthropic_version
 
