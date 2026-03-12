@@ -5,7 +5,6 @@ import re
 import shutil
 import subprocess
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -231,7 +230,6 @@ class ProxyExtrasDBManager:
         idempotent_patterns = [
             r"already exists",
             r"column .* already exists",
-            r"duplicate key value violates",
             r"relation .* already exists",
             r"constraint .* already exists",
             r"does not exist",
@@ -244,97 +242,18 @@ class ProxyExtrasDBManager:
         return False
 
     @staticmethod
-    def _resolve_all_migrations(
-        migrations_dir: str, schema_path: str, mark_all_applied: bool = True
-    ):
+    def _mark_all_migrations_applied(migrations_dir: str):
         """
-        1. Compare the current database state to schema.prisma and generate a migration for the diff.
-        2. Run prisma migrate deploy to apply any pending migrations.
-        3. Mark all existing migrations as applied.
+        Mark all existing migrations as applied in the _prisma_migrations table.
+
+        Used after creating a baseline migration for an existing database (P3005),
+        so that Prisma knows these migrations have already been reflected in the schema.
+
+        This does NOT generate or apply any schema diffs — it only updates migration
+        tracking state.
         """
-        database_url = os.getenv("DATABASE_URL")
-        if not database_url:
-            logger.error("DATABASE_URL not set")
-            return
-
-        diff_dir = (
-            Path(migrations_dir)
-            / "migrations"
-            / f"{datetime.now().strftime('%Y%m%d%H%M%S')}_baseline_diff"
-        )
-        try:
-            diff_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            if "Permission denied" in str(e):
-                logger.warning(
-                    f"Permission denied - {e}\nunable to baseline db. Set LITELLM_MIGRATION_DIR environment variable to a writable directory to enable migrations."
-                )
-                return
-            raise e
-        diff_sql_path = diff_dir / "migration.sql"
-
-        # 1. Generate migration SQL for the diff between DB and schema
-        try:
-            logger.info("Generating migration diff between DB and schema.prisma...")
-            with open(diff_sql_path, "w") as f:
-                subprocess.run(
-                    [
-                        _get_prisma_command(),
-                        "migrate",
-                        "diff",
-                        "--from-url",
-                        database_url,
-                        "--to-schema-datamodel",
-                        schema_path,
-                        "--script",
-                    ],
-                    check=True,
-                    timeout=60,
-                    stdout=f,
-                    env=_get_prisma_env(),
-                )
-        except subprocess.CalledProcessError as e:
-            logger.warning(f"Failed to generate migration diff: {e.stderr}")
-        except subprocess.TimeoutExpired:
-            logger.warning("Migration diff generation timed out.")
-
-        # check if the migration was created
-        if not diff_sql_path.exists():
-            logger.warning("Migration diff was not created")
-            return
-        logger.info(f"Migration diff created at {diff_sql_path}")
-
-        # 2. Run prisma db execute to apply the migration
-        try:
-            logger.info("Running prisma db execute to apply the migration diff...")
-            result = subprocess.run(
-                [
-                    _get_prisma_command(),
-                    "db",
-                    "execute",
-                    "--file",
-                    str(diff_sql_path),
-                    "--schema",
-                    schema_path,
-                ],
-                timeout=60,
-                check=True,
-                capture_output=True,
-                text=True,
-                env=_get_prisma_env(),
-            )
-            logger.info(f"prisma db execute stdout: {result.stdout}")
-            logger.info("✅ Migration diff applied successfully")
-        except subprocess.CalledProcessError as e:
-            logger.warning(f"Failed to apply migration diff: {e.stderr}")
-        except subprocess.TimeoutExpired:
-            logger.warning("Migration diff application timed out.")
-
-        # 3. Mark all migrations as applied
-        if not mark_all_applied:
-            return
         migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
-        logger.info(f"Resolving {len(migration_names)} migrations")
+        logger.info(f"Marking {len(migration_names)} migrations as applied")
         for migration_name in migration_names:
             try:
                 logger.info(f"Resolving migration: {migration_name}")
@@ -354,10 +273,145 @@ class ProxyExtrasDBManager:
                 )
                 logger.debug(f"Resolved migration: {migration_name}")
             except subprocess.CalledProcessError as e:
-                if "is already recorded as applied in the database." not in e.stderr:
-                    logger.warning(
-                        f"Failed to resolve migration {migration_name}: {e.stderr}"
+                if "is already recorded as applied in the database." in e.stderr:
+                    logger.debug(
+                        f"Migration {migration_name} already recorded as applied"
                     )
+                else:
+                    raise RuntimeError(
+                        f"Failed to mark migration {migration_name} as applied: {e.stderr}"
+                    ) from e
+
+    @staticmethod
+    def _resolve_failed_migration(e: subprocess.CalledProcessError):
+        """
+        Handle a failed migration (P3009 or P3018) by resolving idempotent errors
+        or raising for non-recoverable errors.
+
+        Raises:
+            RuntimeError: If the error is non-idempotent, a permission error, or
+                          the migration name cannot be extracted.
+        """
+        stderr = e.stderr
+
+        # Determine error code and extract migration name
+        if "P3009" in stderr:
+            migration_match = re.search(r"`(\d+_.*)` migration", stderr)
+            if not migration_match:
+                raise RuntimeError(
+                    f"Migration failed (P3009) but could not extract migration name. "
+                    f"Manual intervention required. Error: {stderr}"
+                ) from e
+            migration_name = migration_match.group(1)
+        elif "P3018" in stderr:
+            if ProxyExtrasDBManager._is_permission_error(stderr):
+                migration_match = re.search(
+                    r"Migration name: (\d+_.*)", stderr
+                )
+                migration_name = (
+                    migration_match.group(1) if migration_match else "unknown"
+                )
+                logger.error(
+                    f"❌ Migration {migration_name} failed due to insufficient permissions. "
+                    f"Please check database user privileges. Error: {stderr}"
+                )
+                if migration_match:
+                    try:
+                        ProxyExtrasDBManager._roll_back_migration(migration_name)
+                        logger.info(
+                            f"Migration {migration_name} marked as rolled back"
+                        )
+                    except Exception as rollback_error:
+                        logger.warning(
+                            f"Failed to mark migration as rolled back: {rollback_error}"
+                        )
+                raise RuntimeError(
+                    f"Migration failed due to permission error. Migration {migration_name} "
+                    f"was NOT applied. Please grant necessary database permissions and retry."
+                ) from e
+
+            migration_match = re.search(r"Migration name: (\d+_.*)", stderr)
+            if not migration_match:
+                raise RuntimeError(
+                    f"Migration failed (P3018) but could not extract migration name. "
+                    f"Manual intervention required. Error: {stderr}"
+                ) from e
+            migration_name = migration_match.group(1)
+        else:
+            raise e  # Not a P3009/P3018 — let outer handler deal with it
+
+        # Check if idempotent — if not, fail fast
+        if not ProxyExtrasDBManager._is_idempotent_error(stderr):
+            logger.error(
+                f"❌ Migration {migration_name} failed with a non-idempotent error. "
+                f"This requires manual intervention. Error: {stderr}"
+            )
+            try:
+                ProxyExtrasDBManager._roll_back_migration(migration_name)
+                logger.info(
+                    f"Migration {migration_name} marked as rolled back"
+                )
+            except Exception as rollback_error:
+                logger.warning(
+                    f"Failed to mark migration as rolled back: {rollback_error}"
+                )
+            raise RuntimeError(
+                f"Migration {migration_name} failed and requires manual intervention. "
+                f"Please inspect the migration and database state, fix the issue, "
+                f"and restart.\n"
+                f"Original error: {stderr}"
+            ) from e
+
+        # Idempotent error — resolve and continue
+        logger.info(
+            f"Migration {migration_name} failed due to idempotent error "
+            f"(e.g., column already exists), resolving as applied"
+        )
+        ProxyExtrasDBManager._roll_back_migration(migration_name)
+        ProxyExtrasDBManager._resolve_specific_migration(migration_name)
+        logger.info(f"✅ Migration {migration_name} resolved.")
+
+    @staticmethod
+    def _deploy_with_idempotent_resolution(max_resolutions: int = 150):
+        """
+        Run prisma migrate deploy, automatically resolving idempotent failures
+        (P3009/P3018 with 'already exists' etc.) in a loop.
+
+        Stops when deploy succeeds or a non-idempotent error is encountered.
+        The max_resolutions cap prevents infinite loops if something goes wrong.
+
+        Raises:
+            RuntimeError: On non-recoverable migration errors.
+            subprocess.CalledProcessError: On unexpected Prisma errors.
+        """
+        for i in range(max_resolutions):
+            try:
+                result = subprocess.run(
+                    [_get_prisma_command(), "migrate", "deploy"],
+                    timeout=60,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=_get_prisma_env(),
+                )
+                logger.info(f"prisma migrate deploy stdout: {result.stdout}")
+                logger.info("✅ prisma migrate deploy completed")
+                return
+            except subprocess.CalledProcessError as e:
+                logger.info(f"prisma db error: {e.stderr}, e: {e.stdout}")
+                if "P3009" in e.stderr or "P3018" in e.stderr:
+                    # Raises RuntimeError for non-recoverable errors,
+                    # returns normally for resolved idempotent errors
+                    ProxyExtrasDBManager._resolve_failed_migration(e)
+                    logger.info("Re-deploying remaining migrations...")
+                    continue
+                else:
+                    raise
+
+        raise RuntimeError(
+            f"Exceeded maximum idempotent resolutions ({max_resolutions}). "
+            f"This likely indicates a deeper issue with migration state."
+        )
 
     @staticmethod
     def setup_database(use_migrate: bool = False) -> bool:
@@ -373,7 +427,7 @@ class ProxyExtrasDBManager:
             bool: True if setup was successful, False otherwise
         """
         schema_path = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
-        for attempt in range(4):
+        for attempt in range(5):
             original_dir = os.getcwd()
             migrations_dir = ProxyExtrasDBManager._get_prisma_dir()
             os.chdir(migrations_dir)
@@ -382,72 +436,11 @@ class ProxyExtrasDBManager:
                 if use_migrate:
                     logger.info("Running prisma migrate deploy")
                     try:
-                        # Set migrations directory for Prisma
-                        result = subprocess.run(
-                            [_get_prisma_command(), "migrate", "deploy"],
-                            timeout=60,
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                            env=_get_prisma_env(),
-                        )
-                        logger.info(f"prisma migrate deploy stdout: {result.stdout}")
-
-                        logger.info("prisma migrate deploy completed")
-
-                        # Run sanity check to ensure DB matches schema
-                        logger.info("Running post-migration sanity check...")
-                        ProxyExtrasDBManager._resolve_all_migrations(
-                            migrations_dir, schema_path, mark_all_applied=False
-                        )
-                        logger.info("✅ Post-migration sanity check completed")
+                        ProxyExtrasDBManager._deploy_with_idempotent_resolution()
                         return True
                     except subprocess.CalledProcessError as e:
                         logger.info(f"prisma db error: {e.stderr}, e: {e.stdout}")
-                        if "P3009" in e.stderr:
-                            # Extract the failed migration name from the error message
-                            migration_match = re.search(
-                                r"`(\d+_.*)` migration", e.stderr
-                            )
-                            if migration_match:
-                                failed_migration = migration_match.group(1)
-                                if ProxyExtrasDBManager._is_idempotent_error(e.stderr):
-                                    logger.info(
-                                        f"Migration {failed_migration} failed due to idempotent error (e.g., column already exists), resolving as applied"
-                                    )
-                                    ProxyExtrasDBManager._roll_back_migration(
-                                        failed_migration
-                                    )
-                                    ProxyExtrasDBManager._resolve_specific_migration(
-                                        failed_migration
-                                    )
-                                    logger.info(
-                                        f"✅ Migration {failed_migration} resolved."
-                                    )
-                                    return True
-                                else:
-                                    logger.info(
-                                        f"Found failed migration: {failed_migration}, marking as rolled back"
-                                    )
-                                    # Mark the failed migration as rolled back
-                                    subprocess.run(
-                                        [
-                                            _get_prisma_command(),
-                                            "migrate",
-                                            "resolve",
-                                            "--rolled-back",
-                                            failed_migration,
-                                        ],
-                                        timeout=60,
-                                        check=True,
-                                        capture_output=True,
-                                        text=True,
-                                        env=_get_prisma_env(),
-                                    )
-                                    logger.info(
-                                        f"✅ Migration {failed_migration} marked as rolled back... retrying"
-                                    )
-                        elif (
+                        if (
                             "P3005" in e.stderr
                             and "database schema is not empty" in e.stderr
                         ):
@@ -456,86 +449,17 @@ class ProxyExtrasDBManager:
                             )
                             ProxyExtrasDBManager._create_baseline_migration(schema_path)
                             logger.info(
-                                "Baseline migration created, resolving all migrations"
+                                "Baseline migration created, marking all existing migrations as applied. "
+                                "This is the standard Prisma baselining approach for databases "
+                                "previously managed by db push."
                             )
-                            ProxyExtrasDBManager._resolve_all_migrations(
-                                migrations_dir, schema_path
+                            ProxyExtrasDBManager._mark_all_migrations_applied(
+                                migrations_dir
                             )
-                            logger.info("✅ All migrations resolved.")
+                            logger.info("✅ All migrations marked as applied.")
                             return True
-                        elif "P3018" in e.stderr:
-                            # Check if this is a permission error or idempotent error
-                            if ProxyExtrasDBManager._is_permission_error(e.stderr):
-                                # Permission errors should NOT be marked as applied
-                                # Extract migration name for logging
-                                migration_match = re.search(
-                                    r"Migration name: (\d+_.*)", e.stderr
-                                )
-                                migration_name = (
-                                    migration_match.group(1)
-                                    if migration_match
-                                    else "unknown"
-                                )
-
-                                logger.error(
-                                    f"❌ Migration {migration_name} failed due to insufficient permissions. "
-                                    f"Please check database user privileges. Error: {e.stderr}"
-                                )
-
-                                # Mark as rolled back and exit with error
-                                if migration_match:
-                                    try:
-                                        ProxyExtrasDBManager._roll_back_migration(
-                                            migration_name
-                                        )
-                                        logger.info(
-                                            f"Migration {migration_name} marked as rolled back"
-                                        )
-                                    except Exception as rollback_error:
-                                        logger.warning(
-                                            f"Failed to mark migration as rolled back: {rollback_error}"
-                                        )
-
-                                # Re-raise the error to prevent silent failures
-                                raise RuntimeError(
-                                    f"Migration failed due to permission error. Migration {migration_name} "
-                                    f"was NOT applied. Please grant necessary database permissions and retry."
-                                ) from e
-
-                            elif ProxyExtrasDBManager._is_idempotent_error(e.stderr):
-                                # Idempotent errors mean the migration has effectively been applied
-                                logger.info(
-                                    "Migration failed due to idempotent error (e.g., column already exists), "
-                                    "resolving as applied"
-                                )
-                                # Extract the migration name from the error message
-                                migration_match = re.search(
-                                    r"Migration name: (\d+_.*)", e.stderr
-                                )
-                                if migration_match:
-                                    migration_name = migration_match.group(1)
-                                    logger.info(
-                                        f"Rolling back migration {migration_name}"
-                                    )
-                                    ProxyExtrasDBManager._roll_back_migration(
-                                        migration_name
-                                    )
-                                    logger.info(
-                                        f"Resolving migration {migration_name} that failed "
-                                        f"due to existing schema objects"
-                                    )
-                                    ProxyExtrasDBManager._resolve_specific_migration(
-                                        migration_name
-                                    )
-                                    logger.info("✅ Migration resolved.")
-                            else:
-                                # Unknown P3018 error - log and re-raise for safety
-                                logger.warning(
-                                    f"P3018 error encountered but could not classify "
-                                    f"as permission or idempotent error. "
-                                    f"Error: {e.stderr}"
-                                )
-                                raise
+                        else:
+                            raise
                 else:
                     # Use prisma db push with increased timeout
                     subprocess.run(
@@ -548,7 +472,7 @@ class ProxyExtrasDBManager:
                 logger.info(f"Attempt {attempt + 1} timed out")
                 time.sleep(random.randrange(5, 15))
             except subprocess.CalledProcessError as e:
-                attempts_left = 3 - attempt
+                attempts_left = 4 - attempt
                 retry_msg = (
                     f" Retrying... ({attempts_left} attempts left)"
                     if attempts_left > 0
