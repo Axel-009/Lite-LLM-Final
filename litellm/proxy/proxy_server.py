@@ -15,6 +15,7 @@ import time
 import traceback
 import warnings
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse, urlunparse
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1464,6 +1465,40 @@ app.add_middleware(
 
 app.add_middleware(PrometheusAuthMiddleware)
 app.add_middleware(InFlightRequestsMiddleware)
+
+
+@app.middleware("http")
+async def rewrite_redirect_location(request: Request, call_next: Any) -> Response:
+    """
+    Rewrite Location headers in redirect responses to use the public
+    hostname from X-Forwarded-Host / X-Forwarded-Proto when available.
+
+    This handles cases where the reverse proxy does not preserve the
+    original Host header (e.g. Kong with preserve_host: false), which
+    causes Starlette's Router.redirect_slashes to build redirect URLs
+    using the internal pod IP instead of the public hostname.
+
+    Only activates when X-Forwarded-Host is present AND the Location
+    header points back to the same host as the incoming request (i.e.
+    a self-referencing redirect). This prevents open-redirect attacks
+    where a malicious client sets X-Forwarded-Host to an attacker domain.
+    """
+    response = await call_next(request)
+    if response.status_code in (301, 302, 307, 308):
+        location = response.headers.get("location", "")
+        fwd_host = request.headers.get("x-forwarded-host", "")
+        fwd_proto = request.headers.get("x-forwarded-proto", "https")
+        if fwd_host and location:
+            parsed = urlparse(location)
+            request_host = request.headers.get("host", "")
+            # Only rewrite absolute URLs whose netloc matches the
+            # incoming Host header (self-referencing redirects).
+            # This is the case where Starlette built the redirect
+            # using the internal pod IP instead of the public hostname.
+            if parsed.netloc and parsed.netloc == request_host:
+                new = parsed._replace(scheme=fwd_proto, netloc=fwd_host)
+                response.headers["location"] = urlunparse(new)
+    return response
 
 
 def mount_swagger_ui():
