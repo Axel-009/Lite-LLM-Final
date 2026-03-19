@@ -5,6 +5,7 @@ This handler provides token counting for partner models hosted on Vertex AI.
 Unlike Gemini models which use Google's token counting API, partner models use
 their respective publisher-specific count-tokens endpoints.
 """
+
 from typing import Any, Dict, Optional
 
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -105,10 +106,9 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
         # Extract Vertex AI credentials and settings
         vertex_credentials = self.get_vertex_ai_credentials(litellm_params)
         vertex_project = self.get_vertex_ai_project(litellm_params)
-        vertex_location = (
-            litellm_params.get("vertex_count_tokens_location")
-            or self.get_vertex_ai_location(litellm_params)
-        )
+        vertex_location = litellm_params.get(
+            "vertex_count_tokens_location"
+        ) or self.get_vertex_ai_location(litellm_params)
 
         # Map empty location/claude models to a supported region for count-tokens endpoint
         # https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/count-tokens
