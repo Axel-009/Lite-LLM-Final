@@ -4,6 +4,7 @@ import { Button, Typography, Spin, Switch, Select, InputNumber } from "antd";
 import { PlusOutlined, DeleteOutlined } from "@ant-design/icons";
 import { getInternalUserSettings, updateInternalUserSettings, modelAvailableCall } from "./networking";
 import BudgetDurationDropdown, { getBudgetDurationLabel } from "./common_components/budget_duration_dropdown";
+import ConfirmSettingsChangeModal, { SettingsChange } from "./common_components/ConfirmSettingsChangeModal";
 import { getModelDisplayName } from "./key_team_helpers/fetch_available_models_team_key";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import NotificationManager from "./molecules/notifications_manager";
@@ -21,6 +22,98 @@ interface TeamEntry {
   user_role: "user" | "admin";
 }
 
+/** Shape returned by the GET endpoint and sent back on PATCH. */
+interface DefaultUserSettingsValues {
+  user_role?: string | null;
+  max_budget?: number | null;
+  budget_duration?: string | null;
+  models?: string[] | null;
+  teams?: (string | TeamEntry)[] | null;
+}
+
+interface SettingsResponse {
+  values: DefaultUserSettingsValues;
+  field_schema: {
+    description?: string;
+    properties: Record<string, { type: string; description?: string; enum?: string[]; items?: { enum?: string[] } }>;
+  };
+}
+
+/** Normalize the backend's union type (string | TeamEntry) to TeamEntry[]. */
+function normalizeTeams(teams: (string | TeamEntry)[]): TeamEntry[] {
+  return teams.map((team) =>
+    typeof team === "string"
+      ? { team_id: team, user_role: "user" as const }
+      : { team_id: team.team_id, max_budget_in_team: team.max_budget_in_team, user_role: team.user_role || "user" },
+  );
+}
+
+/**
+ * Compare original settings values against edited values and return a list of
+ * human-readable changes. A change is "destructive" if something was removed,
+ * cleared, or reduced.
+ */
+export function computeSettingsDiff(
+  original: DefaultUserSettingsValues,
+  edited: DefaultUserSettingsValues,
+): { changes: SettingsChange[]; hasDestructiveChanges: boolean } {
+  const changes: SettingsChange[] = [];
+
+  // --- Teams ---
+  const oldTeams = normalizeTeams(original.teams || []);
+  const newTeams = normalizeTeams(edited.teams || []);
+  const oldTeamMap = new Map(oldTeams.map((t) => [t.team_id, t]));
+  const newTeamIds = new Set(newTeams.map((t) => t.team_id));
+
+  for (const t of oldTeams) {
+    if (!newTeamIds.has(t.team_id)) {
+      changes.push({ field: "Teams", type: "removed", details: `Team "${t.team_id}" removed` });
+    }
+  }
+  for (const t of newTeams) {
+    if (!t.team_id) continue;
+    const old = oldTeamMap.get(t.team_id);
+    if (!old) {
+      changes.push({ field: "Teams", type: "added", details: `Team "${t.team_id}" added` });
+      continue;
+    }
+    if (old.max_budget_in_team !== t.max_budget_in_team) {
+      const fmt = (v?: number) => (v !== undefined ? `$${v}` : "No limit");
+      changes.push({ field: "Teams", type: "changed", details: `Team "${t.team_id}" budget: ${fmt(old.max_budget_in_team)} → ${fmt(t.max_budget_in_team)}` });
+    }
+    if (old.user_role !== t.user_role) {
+      changes.push({ field: "Teams", type: "changed", details: `Team "${t.team_id}" role: ${old.user_role} → ${t.user_role}` });
+    }
+  }
+
+  // --- Models ---
+  const oldModels = new Set(original.models || []);
+  const newModels = new Set(edited.models || []);
+  const removedModels = [...oldModels].filter((m) => !newModels.has(m));
+  const addedModels = [...newModels].filter((m) => !oldModels.has(m));
+  if (removedModels.length) changes.push({ field: "Models", type: "removed", details: `${removedModels.join(", ")} removed` });
+  if (addedModels.length) changes.push({ field: "Models", type: "added", details: `${addedModels.join(", ")} added` });
+
+  // --- Scalars ---
+  const scalarKeys = ["user_role", "max_budget", "budget_duration"] as const;
+  for (const key of scalarKeys) {
+    const oldVal = original[key] ?? null;
+    const newVal = edited[key] ?? null;
+    if (oldVal === newVal) continue;
+
+    const displayName = key.replace(/_/g, " ").replace(/\b\w/g, (l) => l.toUpperCase());
+    if (oldVal != null && newVal == null) {
+      changes.push({ field: displayName, type: "removed", details: `Cleared (was "${oldVal}")` });
+    } else if (oldVal == null && newVal != null) {
+      changes.push({ field: displayName, type: "added", details: `Set to "${newVal}"` });
+    } else {
+      changes.push({ field: displayName, type: "changed", details: `"${oldVal}" → "${newVal}"` });
+    }
+  }
+
+  return { changes, hasDestructiveChanges: changes.some((c) => c.type === "removed" || c.type === "changed") };
+}
+
 const DefaultUserSettings: React.FC<DefaultUserSettingsProps> = ({
   accessToken,
   possibleUIRoles,
@@ -28,11 +121,14 @@ const DefaultUserSettings: React.FC<DefaultUserSettingsProps> = ({
   userRole,
 }) => {
   const [loading, setLoading] = useState<boolean>(true);
-  const [settings, setSettings] = useState<any>(null);
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [editedValues, setEditedValues] = useState<any>({});
+  const [editedValues, setEditedValues] = useState<DefaultUserSettingsValues>({});
   const [saving, setSaving] = useState<boolean>(false);
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [showConfirmModal, setShowConfirmModal] = useState<boolean>(false);
+  const [pendingChanges, setPendingChanges] = useState<SettingsChange[]>([]);
+  const [pendingProcessedValues, setPendingProcessedValues] = useState<DefaultUserSettingsValues | null>(null);
   const { Paragraph } = Typography;
   const { Option } = Select;
 
@@ -71,60 +167,63 @@ const DefaultUserSettings: React.FC<DefaultUserSettingsProps> = ({
     fetchSSOSettings();
   }, [accessToken]);
 
-  const handleSaveSettings = async () => {
-    if (!accessToken) return;
+  /** Perform the actual API save. Returns true on success, false on failure. */
+  const executeSave = async (processedValues: DefaultUserSettingsValues): Promise<boolean> => {
+    if (!accessToken) return false;
 
     setSaving(true);
     try {
-      // Convert empty strings to null
-      const processedValues = Object.entries(editedValues).reduce(
-        (acc, [key, value]) => {
-          acc[key] = value === "" ? null : value;
-          return acc;
-        },
-        {} as Record<string, any>,
-      );
-
       const updatedSettings = await updateInternalUserSettings(accessToken, processedValues);
-      setSettings({ ...settings, values: updatedSettings.settings });
+      setSettings((prev) => prev ? { ...prev, values: updatedSettings.settings } : null);
       setIsEditing(false);
+      return true;
     } catch (error) {
       console.error("Error updating SSO settings:", error);
       NotificationManager.fromBackend("Failed to update settings: " + error);
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
-  const handleTextInputChange = (key: string, value: any) => {
-    setEditedValues((prev: Record<string, any>) => ({
-      ...prev,
-      [key]: value,
-    }));
+  /** Called when user clicks "Save Changes". Shows modal if destructive. */
+  const handleSaveSettings = async () => {
+    if (!accessToken) return;
+
+    // Convert empty strings to null
+    const processedValues = Object.fromEntries(
+      Object.entries(editedValues).map(([key, value]) => [key, value === "" ? null : value]),
+    ) as DefaultUserSettingsValues;
+
+    const { changes, hasDestructiveChanges } = computeSettingsDiff(
+      settings?.values || {},
+      processedValues,
+    );
+
+    if (hasDestructiveChanges) {
+      setPendingChanges(changes);
+      setPendingProcessedValues(processedValues);
+      setShowConfirmModal(true);
+      return;
+    }
+
+    // No destructive changes — save directly
+    await executeSave(processedValues);
   };
 
-  // Helper function to normalize teams array to consistent format
-  const normalizeTeams = (teams: any[]): TeamEntry[] => {
-    if (!teams || !Array.isArray(teams)) return [];
+  /** Called when user confirms changes in the modal. Only clears modal on success. */
+  const handleConfirmSave = async () => {
+    if (!pendingProcessedValues) return;
+    const success = await executeSave(pendingProcessedValues);
+    if (success) {
+      setShowConfirmModal(false);
+      setPendingChanges([]);
+      setPendingProcessedValues(null);
+    }
+  };
 
-    return teams.map((team) => {
-      if (typeof team === "string") {
-        return {
-          team_id: team,
-          user_role: "user" as const,
-        };
-      } else if (typeof team === "object" && team.team_id) {
-        return {
-          team_id: team.team_id,
-          max_budget_in_team: team.max_budget_in_team,
-          user_role: team.user_role || "user",
-        };
-      }
-      return {
-        team_id: "",
-        user_role: "user" as const,
-      };
-    });
+  const handleTextInputChange = (key: string, value: any) => {
+    setEditedValues((prev) => ({ ...prev, [key]: value }));
   };
 
   // Teams editor component
@@ -290,6 +389,19 @@ const DefaultUserSettings: React.FC<DefaultUserSettingsProps> = ({
             </Option>
           ))}
         </Select>
+      );
+    } else if (type === "number") {
+      return (
+        <InputNumber
+          style={{ width: "100%" }}
+          value={editedValues[key] as number | undefined}
+          onChange={(value) => handleTextInputChange(key, value)}
+          placeholder={property.description || ""}
+          className="mt-2"
+          min={0}
+          step={0.01}
+          precision={2}
+        />
       );
     } else if (type === "string" && property.enum) {
       return (
@@ -484,6 +596,18 @@ const DefaultUserSettings: React.FC<DefaultUserSettingsProps> = ({
       <Divider />
 
       <div className="mt-4 space-y-4">{renderSettings()}</div>
+
+      <ConfirmSettingsChangeModal
+        isOpen={showConfirmModal}
+        changes={pendingChanges}
+        onConfirm={handleConfirmSave}
+        onCancel={() => {
+          setShowConfirmModal(false);
+          setPendingChanges([]);
+          setPendingProcessedValues(null);
+        }}
+        confirmLoading={saving}
+      />
     </Card>
   );
 };
