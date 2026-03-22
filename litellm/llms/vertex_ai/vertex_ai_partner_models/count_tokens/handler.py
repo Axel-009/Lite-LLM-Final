@@ -106,16 +106,13 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
         # Extract Vertex AI credentials and settings
         vertex_credentials = self.get_vertex_ai_credentials(litellm_params)
         vertex_project = self.get_vertex_ai_project(litellm_params)
-        vertex_location = litellm_params.get(
-            "vertex_count_tokens_location"
-        ) or self.get_vertex_ai_location(litellm_params)
+        vertex_location = self.get_vertex_ai_location(litellm_params)
 
-        # Map empty location/claude models to a supported region for count-tokens endpoint
+        # common_utils.py already resolves vertex_count_tokens_location and
+        # passes it as vertex_location through the call chain.  Only default
+        # when no location is set at all.
         # https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/count-tokens
-        if not vertex_location or (
-            "claude" in model.lower()
-            and not litellm_params.get("vertex_count_tokens_location")
-        ):
+        if not vertex_location:
             vertex_location = "us-central1"
 
         # Get access token and resolved project ID
