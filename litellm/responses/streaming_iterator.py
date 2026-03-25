@@ -3,7 +3,7 @@ import json
 import time
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import httpx
 
@@ -42,6 +42,7 @@ from litellm.types.llms.openai import (
     ResponseCreatedEvent,
     ResponseCompletedEvent,
     ResponseInProgressEvent,
+    PART_UNION_TYPES,
     ResponsesAPIRequestParams,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -819,7 +820,10 @@ def _dump_response_object(obj: Any) -> Dict[str, Any]:
 
 
 def _build_response_status_event(
-    event_type: ResponsesAPIStreamEvents,
+    event_type: Literal[
+        ResponsesAPIStreamEvents.RESPONSE_CREATED,
+        ResponsesAPIStreamEvents.RESPONSE_IN_PROGRESS,
+    ],
     transformed: ResponsesAPIResponse,
 ) -> ResponsesAPIStreamingResponse:
     in_progress_response = transformed.model_copy(
@@ -839,6 +843,7 @@ def _build_content_part_done_event(
     part_payload: Dict[str, Any],
 ) -> Optional[ContentPartDoneEvent]:
     part_type = part_payload.get("type")
+    part: PART_UNION_TYPES
     if part_type == "output_text":
         annotations = [
             BaseLiteLLMOpenAIResponseObject(**annotation)
