@@ -29,15 +29,19 @@ class _FakeLoggingObj:
         self.async_success_calls = 0
         self.failure_calls = 0
         self.async_failure_calls = 0
+        self.last_success_kwargs = None
+        self.last_async_success_kwargs = None
         self.start_time = datetime.now()
         self.model_call_details = {"litellm_params": {}}
 
     # Signature alignment with Logging handlers
     def success_handler(self, *args, **kwargs):
         self.success_calls += 1
+        self.last_success_kwargs = kwargs
 
     async def async_success_handler(self, *args, **kwargs):
         self.async_success_calls += 1
+        self.last_async_success_kwargs = kwargs
 
     def failure_handler(self, *args, **kwargs):
         self.failure_calls += 1
@@ -360,6 +364,8 @@ async def test_cached_responses_stream_async_hit_triggers_success_callbacks(
     assert streamed_events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     assert logging_obj.success_calls == 1
     assert logging_obj.async_success_calls == 1
+    assert logging_obj.last_success_kwargs["cache_hit"] is True
+    assert logging_obj.last_async_success_kwargs["cache_hit"] is True
     assert hook_calls["post_call"] == 1
     assert hook_calls["metadata"] == 1
     litellm.cache.async_add_cache.assert_not_called()
@@ -413,6 +419,8 @@ def test_cached_responses_stream_sync_hit_triggers_success_callbacks(monkeypatch
     assert streamed_events[-1].type == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     assert logging_obj.success_calls == 1
     assert logging_obj.async_success_calls == 1
+    assert logging_obj.last_success_kwargs["cache_hit"] is True
+    assert logging_obj.last_async_success_kwargs["cache_hit"] is True
     assert hook_calls["post_call"] == 1
     assert hook_calls["metadata"] == 1
     litellm.cache.async_add_cache.assert_not_called()
