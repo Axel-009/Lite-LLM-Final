@@ -3,7 +3,7 @@ import json
 import time
 import traceback
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 import httpx
 
@@ -821,7 +821,9 @@ class CachedResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
             self,
             response=httpx.Response(200),
             model=getattr(response, "model", ""),
-            responses_api_provider_config=_PassthroughResponsesAPIConfig(),
+            responses_api_provider_config=cast(
+                BaseResponsesAPIConfig, _PassthroughResponsesAPIConfig()
+            ),
             logging_obj=logging_obj,
             litellm_metadata=None,
             custom_llm_provider="cached_response",
